@@ -1,0 +1,66 @@
+/**
+ * @file parameters.hpp
+ * @author WangLiansheng (lswang@mail.ecust.edu.cn)
+ * @date 2023-03-14
+ * @copyright Copyright (c) 2023
+ */
+
+#ifndef PARAMETERS_HPP_
+#define PARAMETERS_HPP_
+
+#include <atomic>
+#include <string>
+#include <vector>
+#include <mutex>
+#include <shared_mutex>
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+
+#include "basic/alias.h"
+#include "basic/Manifold.h"
+
+namespace LI2Sup{
+
+
+  /// evaluation
+  extern bool g_time_eva;
+
+  extern std::string g_imu_topic;
+  extern std::string g_lidar_topic;
+
+  extern int   g_lidar_type;       // 1: mid360, 2: hesai16, 3: velo16, 4: velo32, 5: vel_nclt, 6: ls16
+  extern float g_blind2;
+  extern float g_maxrange2;
+  extern int   g_filter_rate;
+  extern bool  g_enable_downsample;
+  extern float g_voxel_fliter_size;
+
+  extern double g_gravity_norm;
+  extern double g_imu_na;
+  extern double g_imu_ng;
+  extern double g_imu_nba;
+  extern double g_imu_nbg;
+
+  extern BASIC::SE3 g_lidar_imu;      // lidar in imu frame
+  extern BASIC::SE3 g_odom_robo;      // lidar in robot frame
+
+  /// hash_map
+  extern std::size_t g_ivox_capacity;
+  extern float       g_ivox_resolution;
+
+  /// kf
+  extern int g_kf_max_iterations;
+  extern double g_kf_quit_eps;
+
+  /// output
+  extern bool g_2_robot;
+  extern bool g_visual_map;
+  extern bool g_visual_dense;
+  extern int  g_pub_step;
+
+  /// for localization
+  extern bool g_update_map;
+
+}
+
+#endif

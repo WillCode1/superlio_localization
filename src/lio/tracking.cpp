@@ -1,0 +1,310 @@
+#include "lio/super_lio_reloc.h"
+#include <tbb/parallel_for.h>
+#include <tbb/blocked_range.h>
+#include <tbb/enumerable_thread_specific.h>
+using namespace BASIC;
+
+namespace LI2Sup{
+
+inline bool calc_plane_coeff(const int N, const std::array<V3, 5>& points, std::array<double, 4>& abcd)
+{
+  Eigen::Vector3d normvec;
+  if (N == 5) {
+    Eigen::Matrix<double, 5, 3> A;
+    Eigen::Matrix<double, 5, 1> b;
+    for (int j = 0; j < 5; j++) {
+      A.row(j) = points[j].cast<double>();
+      b(j) = -1.0;
+    }
+    normvec = A.colPivHouseholderQr().solve(b);
+  }
+  else {
+    Eigen::Matrix<double, 4, 3> A;
+    Eigen::Matrix<double, 4, 1> b;
+
+    for (int j = 0; j < N; j++) {
+      A.row(j) = points[j].cast<double>();
+      b(j) = -1.0;
+    }
+    normvec = A.colPivHouseholderQr().solve(b);
+  }
+
+  double n = normvec.norm();
+  if (n < 1e-6f) return false;
+
+  abcd[3] = 1.0 / n;
+  normvec *= abcd[3];
+  abcd[0] = normvec[0];
+  abcd[1] = normvec[1];
+  abcd[2] = normvec[2];
+
+  for (int i = 0; i < N; ++i) {
+    const V3& p = points[i];
+    auto dist = abcd[0] * p(0) + abcd[1] * p(1) + abcd[2] * p(2) + abcd[3];
+    if (std::abs(dist) > 0.1) return false;
+  }
+  return true;
+}
+
+
+inline bool compute_error(
+  const std::array<double, 4>& abcd, const V3& point,
+  const float length, scalar& error)
+{
+  error = abcd[0] * point[0] + abcd[1] * point[1] + abcd[2] * point[2] + abcd[3];
+  return length > 81 * error * error;
+}
+
+
+void SuperLIOReLoc::stateWaitKFInit()
+{
+  if (kf_init()) {
+    state_fn_ = &SuperLIOReLoc::stateWaitMapInit;
+    RCLCPP_INFO_STREAM(rclcpp::get_logger("superlio_localization"), GREEN << " ---> [SuperLIO]: KF init done" << RESET);
+  }
+}
+
+void SuperLIOReLoc::stateWaitMapInit()
+{
+  kf_->init_ = true;
+  state_fn_ = &SuperLIOReLoc::stateProcess;
+}
+
+bool SuperLIOReLoc::processFrame(){
+  if(!data_wrapper_->sync_measure(measures_)){
+    return false;
+  }
+  (this->*state_fn_)();
+  return true;
+}
+
+
+void SuperLIOReLoc::stateProcess(){
+
+  if(g_time_eva){
+    time_record_.Evaluate([this](){Propagation_Undistort();}, "[Undistort]");
+    time_record_.Evaluate([this]() { DownSample(); }, "[DownSample]");
+    time_record_.Evaluate([this]() { Observe(); }, "[Observe]");
+    if (!AcceptObservation()) return;
+    time_record_.Evaluate([this]() { UpdateMap(); }, "[UpdateMap]");
+  }else{
+    Propagation_Undistort();
+    DownSample();
+    Observe();
+    if (!AcceptObservation()) return;
+    UpdateMap();
+  }
+  Output();
+
+}
+
+
+void SuperLIOReLoc::Propagation_Undistort(){
+  propagate_states_.clear();
+  if (kf_->GetTime() >= 0)
+    propagate_states_.emplace_back(kf_->GetDynamicState());
+  kf_->SetObsTime(measures_.lidar.end_time);
+  for (auto &imu : measures_.imu) {
+    kf_->Predict(imu);
+    if ((kf_->GetTime() >= 0 &&
+        (propagate_states_.empty() || kf_->GetTime() > propagate_states_.back().time)))
+      propagate_states_.emplace_back(kf_->GetDynamicState());
+  }
+
+  // Never voxelize a cloud transformed with a non-finite prediction.
+  if (!kf_->Finite()) {
+    scan_undistort_full_->clear();
+    return;
+  }
+  static const M3 TLI_R = g_lidar_imu.R_;
+  static const V3 TLI_t = g_lidar_imu.t_;
+  const SE3 T_end = kf_->GetSE3();
+  const M3  R_inv = T_end.R_.transpose();
+  const V3  T_end_t = T_end.t_;
+  const double start_time = measures_.lidar.start_time;
+  auto& raw_pc = measures_.lidar.pc;
+
+  std::size_t ptsize = raw_pc->points.size();
+  scan_undistort_full_->resize(ptsize);
+
+  tbb::parallel_for(
+  tbb::blocked_range<size_t>(0, ptsize),
+  [&](const tbb::blocked_range<size_t>& r) {
+    M3 R_h, R_t; V3 p_h, v_h, acc_t, w_t;
+    for (size_t idx = r.begin(); idx < r.end(); ++idx) {
+      auto& pt_full = scan_undistort_full_->points[idx];
+      const auto& pt = raw_pc->points[idx];
+      pt_full.intensity = pt.intensity;
+      double query_time = start_time + pt.offset_time;
+      if (propagate_states_.empty() || query_time > propagate_states_.back().time ||
+          (query_time <= propagate_states_.front().time)) {
+        V3 raw(pt.x, pt.y, pt.z);
+        V3 eigen_point = TLI_R * raw + TLI_t;
+        pt_full.x = eigen_point[0];
+        pt_full.y = eigen_point[1];
+        pt_full.z = eigen_point[2];
+        continue;
+      }
+      auto match_iter = propagate_states_.begin();
+      for (auto iter = propagate_states_.begin(); std::next(iter) != propagate_states_.end(); ++iter) {
+        auto next_iter = std::next(iter);
+        if (iter->time < query_time && next_iter->time >= query_time) {
+          match_iter = iter;
+          break;
+        }
+      }
+      auto match_iter_n = std::next(match_iter);
+      double dt = match_iter_n->time - match_iter->time;
+      double tau = query_time - match_iter->time;
+      double s   = tau / dt;
+      R_h = match_iter->R;
+      R_t = match_iter_n->R;
+      p_h = match_iter->p;
+      v_h = match_iter->v;
+      acc_t = match_iter_n->a;
+      w_t = match_iter_n->w;
+      M3 R_i = Quat(R_h).slerp(s, Quat(R_t)).toRotationMatrix();
+      V3 p_i = p_h + v_h * tau + 0.5 * acc_t * tau * tau;
+      V3 t_ei = p_i - T_end_t;
+      V3 raw(pt.x, pt.y, pt.z);
+      V3 eigen_point = R_inv * (R_i * (TLI_R * raw + TLI_t) + t_ei);
+      pt_full.x = eigen_point[0];
+      pt_full.y = eigen_point[1];
+      pt_full.z = eigen_point[2];
+    }
+  });
+}
+
+
+void SuperLIOReLoc::DownSample(){
+  if (g_enable_downsample)
+  {
+    voxel_grid_fliter_.setInputCloud(scan_undistort_full_);
+    voxel_grid_fliter_.filter(ds_undistort_);
+  }
+  else
+  {
+    *ds_undistort_ = *scan_undistort_full_;
+  }
+}
+
+
+struct ThreadACC{
+  std::size_t matches = 0;
+  M6d HTVH = M6d::Zero();
+  V6d HTVr = V6d::Zero();
+  ThreadACC(): HTVH(M6d::Zero()), HTVr(V6d::Zero()) {}
+};
+
+
+void SuperLIOReLoc::Observe(){
+  observation_ok_ = false;
+  matched_points_ = 0;
+  size_t ptsize = ds_undistort_->size();
+
+  if ((!ptsize || ptsize > std::size(effect_mask_) ||
+      !kf_->Finite() || kf_->GetTime() < 0)) return;
+  static std::vector<float> _lengths;
+  points_body_v3_.resize(ptsize);
+  _lengths.resize(ptsize);
+
+  effect_knn_num_ = ptsize;
+  std::iota(effect_knn_idxs_.begin(), effect_knn_idxs_.begin() + ptsize, 0);
+
+  for(size_t i = 0; i < ptsize; ++i){
+    const auto& point_body_pcl = ds_undistort_->points[i];
+    points_body_v3_[i] = V3(point_body_pcl.x, point_body_pcl.y, point_body_pcl.z);
+    _lengths[i] = points_body_v3_[i].norm();
+  }
+
+  ivox_->reset_max_group();
+  int iter_num = 0;
+
+  observation_ok_ = kf_->UpdateObserve([&, this](const ESKF::KFState &kf_state, M6 &HTVH, V6 &HTVr) {
+    const SE3 pose = kf_state.pose;
+    const bool need_converge = kf_state.need_converge;
+    const M3d R_transpose = (pose.R_.transpose()).cast<double>();
+
+    tbb::enumerable_thread_specific<ThreadACC> tls_acc;
+
+    tbb::parallel_for(
+      tbb::blocked_range<size_t>(0, effect_knn_num_),
+      [&](const tbb::blocked_range<size_t>& r) {
+        KNNHeapType top_K;
+        auto& local_acc = tls_acc.local();
+        for (size_t r_s = r.begin(); r_s < r.end(); ++r_s) {
+          int idx = effect_knn_idxs_[r_s];
+          V3& point_body = points_body_v3_[idx];
+          V3 point_world = pose * point_body;
+
+          if(!need_converge){
+            top_K.reset();
+            ivox_->getTopK(point_world, top_K);
+            if(top_K.count < 4){
+              effect_mask_[idx] = false;
+              effect_knn_mask_[idx] = false;
+              continue;
+            }
+            effect_knn_mask_[idx] = true;
+            effect_mask_[idx] = calc_plane_coeff(top_K.count, top_K.points_, abcd_vec_[idx]);
+          }
+
+          if(!effect_mask_[idx]) continue;
+
+          auto& abcd = abcd_vec_[idx];
+          scalar error;
+          effect_mask_[idx] = compute_error(abcd, point_world, _lengths[idx], error);
+          if(!effect_mask_[idx]) continue;
+
+          {
+            V3d normvec(abcd[0], abcd[1], abcd[2]);
+            V3d nb = R_transpose * normvec;
+            V3d point_body_d = point_body.cast<double>();
+            V6d J;
+            J.head<3>() = point_body_d.cross(nb);
+            J.tail<3>() = normvec;
+
+            ++local_acc.matches;
+            local_acc.HTVH += J * 1000 * J.transpose();
+            local_acc.HTVr -= J * 1000 * error;
+          }
+        }
+    });
+
+    M6d sum_HTVH = M6d::Zero();
+    V6d sum_HTVr = V6d::Zero();
+    // Each iteration builds a fresh system. Keep only its actual contributors,
+    // not the larger set of points that merely passed the KNN search.
+    matched_points_ = 0;
+    for(const auto& local_acc : tls_acc){
+      matched_points_ += local_acc.matches;
+      sum_HTVH += local_acc.HTVH;
+      sum_HTVr += local_acc.HTVr;
+    }
+    HTVH = sum_HTVH.cast<scalar>();
+    HTVr = sum_HTVr.cast<scalar>();
+
+    if(need_converge) return;
+
+    int _effect_knn_num = 0;
+    for(size_t i = 0; i < effect_knn_num_; ++i){
+      int idx = effect_knn_idxs_[i];
+      if(!effect_knn_mask_[idx]) continue;
+      effect_knn_idxs_[_effect_knn_num] = idx;
+      _effect_knn_num++;
+    }
+
+    effect_knn_num_ = _effect_knn_num;
+
+    iter_num++;
+  });
+
+
+}
+
+void SuperLIOReLoc::printTimeRecord(){
+  if(!g_time_eva) return;
+  time_record_.PrintAll();
+}
+
+} // namespace END.

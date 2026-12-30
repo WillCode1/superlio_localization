@@ -1,0 +1,121 @@
+/**:
+  ros__parameters:
+    # Directory containing globalmap.pcd. Can also be set with map_path:=... at launch.
+    official.map_path: "/home/will/tmp/floor_no_loop"
+
+    # ---- LiDAR input and current scan ----
+    lio.sensor.filter_rate: 3           # integer stride, also applied before relocalization
+    lio.sensor.enable_downsample: true
+    lio.sensor.voxel_fliter_size: 0.5  # m, after undistortion during LIO tracking
+
+    # ---- Fixed prior map for LIO tracking ----
+    lio.hash_map.vox_resolution: 0.5   # m, subvoxel edge is half this value
+    lio.localization.update_map: false
+
+    # ---- LIO iteration limits ----
+    lio.kf.kf_max_iterations: 4
+    # Localization only: 0.001 often exhausts all four iterations on the fixed map.
+    lio.kf.kf_quit_eps: 0.001
+
+    # ---- Relocalization strategy and scan accumulation ----
+    # bbs3d         : global search without any prior pose (recommended)
+    # scan_context  : needs scancontext/*.scd + trajectory.pcd
+    # manually_set  : only uses /initialpose
+    # A queued /initialpose acts as fallback when automatic search fails.
+    relocalization.algorithm_type: "bbs3d"
+    # relocalization.algorithm_type: "manually_set"
+    relocalization.accumulate_frames: 5
+
+    # ---- 3D-BBS global search (CUDA or CPU / OpenMP) ----
+    # Build <map_path>/voxelmaps_coords/ on the fly when it is missing.
+    bbs3d.voxelmap_auto_build: true
+    bbs3d.min_level_res: 0.5      # 0.5 indoor, 1.0 outdoor (coarser = faster)
+    bbs3d.max_level: 6
+    # The gravity-aligned roll/pitch prior is added on top of this window at
+    # runtime; keep the window a little wider than the IMU/leveling residual.
+    bbs3d.min_rpy: [-0.04,-0.04, 0.0]
+    bbs3d.max_rpy: [0.04,0.04, 6.28]
+    bbs3d.score_threshold_percentage: 0.9
+    bbs3d.tar_leaf_size: 0.1      # unused when loading prebuilt voxelmaps_coords/
+    bbs3d.src_leaf_size: 2.0      # downsample of the query scan (0 = off)
+    bbs3d.min_scan_range: 0.0
+    bbs3d.max_scan_range: 100.0
+    bbs3d.num_threads: 6          # OpenMP threads for the scoring pass
+    bbs3d.timeout_msec: 20000         # 0 = no timeout
+    bbs3d.use_gicp: false
+
+    # ---- Manual initial pose and local NDT search ----
+    # Local NDT: +/- X,Y in metres (0.5 m increments), +/- LiDAR yaw in degrees.
+    # Z is the IMU map height used when the RViz arrow has z=0. Set for the current floor.
+    relocalization.manual_search_x: 5.0
+    relocalization.manual_search_y: 5.0
+    relocalization.manual_search_yaw_deg: 60.0
+    relocalization.manual_initial_z: 0.0
+    relocalization.ndt_min_confidence: 1.8
+
+    # ---- Optional GNSS prior ----
+    relocalization.use_gnss: false
+    relocalization.gnss_has_heading: true
+    # Map-frame nav_msgs/Odometry; set gnss_has_heading=false for position only.
+    relocalization.gnss_topic: "/gnss/odom"
+
+    # ---- NDT fine alignment ----
+    ndt.step_size: 0.1
+    ndt.resolution: 1.0
+
+    # ---- Optional GICP refinement ----
+    gicp.use_gicp: false
+    gicp.filter_range: 80.0
+    gicp.downsample: 0.2
+    gicp.search_radius: 0.5
+    gicp.teps: 0.001
+    gicp.feps: 0.001
+    gicp.fitness_score: 0.3
+
+    # false: skip IMU/LiDAR health checks and sync timeouts; no SENSOR_ERROR or sensor reset.
+    # Invalid and out-of-order inputs are still dropped. Tracking checks are independent.
+    lio.localization.sensor_check_enable: true
+
+    # ---- IMU health: consecutive bad samples share one counter ----
+    lio.localization.imu_timeout: 0.30         # s without receiving IMU data (wall time)
+    lio.localization.imu_gap: 0.05             # s; count forward gaps, keep otherwise valid samples
+    lio.localization.imu_rollback: 0.02        # s; larger backward jumps trigger SENSOR_ERROR immediately
+    lio.localization.imu_fail_samples: 3        # includes gaps, invalid samples and per-axis violations
+    lio.localization.max_acceleration: 6.0     # g, absolute limit per axis, including gravity
+    lio.localization.max_angular_velocity: 6.0 # rad/s, absolute limit per axis
+
+    # ---- LiDAR health: consecutive bad frames share one counter ----
+    lio.localization.lidar_timeout: 0.50      # s without receiving LiDAR data (wall time)
+    lio.localization.lidar_gap: 0.20          # s; count forward gaps, fail immediately on larger backjumps
+    lio.localization.lidar_fail_frames: 3
+    lio.localization.min_lidar_points: 10     # raw points before stride, tag and range filters
+
+    # ---- Sensor synchronization and recovery ----
+    lio.localization.sync_timeout: 1.0        # s without a valid synchronized frame (wall time)
+    lio.localization.recover_frames: 3        # clean synced frames before restarting relocalization
+
+    # After relocalization, withhold pose output until this many consecutive healthy LIO frames.
+    lio.localization.normal_confirm_frames: 10  # ~1 s at 10 Hz; 1 restores first-frame confirmation
+
+    # ---- Tracking loss: consecutive LiDAR frames, independent counters ----
+    # false: speed/match warnings only. Independent of sensor checks; filter safety is always active.
+    lio.localization.lost_check_enable: true
+    lio.localization.max_velocity_xy: 2.0     # world-frame horizontal speed, m/s
+    lio.localization.max_velocity_z: 1.5      # absolute world-frame vertical speed, m/s
+    lio.localization.velocity_fail_frames: 5
+    # Critical speeds reject the current LiDAR frame immediately (strictly greater, m/s).
+    lio.localization.critical_velocity_xy: 3.0
+    lio.localization.critical_velocity_z: 2.0
+    lio.localization.min_match_ratio: 0.2     # final plane constraints / downsampled points
+    lio.localization.match_fail_frames: 5
+
+    # ---- Health log and pose output ----
+    # Absolute or working-directory relative; empty disables health.log.
+    lio.localization.log_dir: "/home/will/code/slam_ws/src/slam/superlio_localization/logs/localization"
+
+    # High-rate IMU prediction for /lio/imu/odom and /lio/robo/odom only.
+    publish.imu_odom: true
+    # Echo the current world->base_link pose to the terminal at ~1 Hz (debug).
+    publish.print_pose: false
+    # Print processing time for each processed localization frame (debug).
+    publish.print_location_cost: true
